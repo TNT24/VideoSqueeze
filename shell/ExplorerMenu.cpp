@@ -8,6 +8,9 @@
 // The same file is used by Renamerama and VideoSqueeze; MenuConfig.h holds the per-app bits.
 
 #include <windows.h>
+#include <exdisp.h>
+#include <shldisp.h>
+#include <shlguid.h>
 #include <shlobj_core.h>
 #include <shobjidl_core.h>
 #include <shlwapi.h>
@@ -74,9 +77,57 @@ namespace
         return quoted;
     }
 
-    void Start(std::wstring commandLine)
+    // Has Explorer start the app, through the desktop window's IShellDispatch2. This handler runs in a surrogate
+    // with the sparse package's identity, and a process it creates itself inherits that identity: the taskbar then
+    // takes the app for the hidden package app (AppListEntry="none") and shows no icon in its right-click menu,
+    // and the button doesn't group with a pinned VideoSqueeze. Started by Explorer, it's the plain exe, the same
+    // as from the Start menu or the classic verb.
+    bool StartThroughExplorer(const std::wstring& exe, const std::wstring& arguments)
+    {
+        ComPtr<IShellWindows> windows;
+        if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&windows))))
+            return false;
+        VARIANT empty{};
+        long hwnd = 0;
+        ComPtr<IDispatch> desktopDispatch;
+        if (windows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &desktopDispatch) != S_OK ||
+            !desktopDispatch)
+            return false;
+        ComPtr<IServiceProvider> services;
+        ComPtr<IShellBrowser> browser;
+        ComPtr<IShellView> view;
+        ComPtr<IShellFolderViewDual> folderView;
+        ComPtr<IDispatch> appDispatch;
+        ComPtr<IShellDispatch2> shell;
+        if (FAILED(desktopDispatch.As(&services)) ||
+            FAILED(services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) ||
+            FAILED(browser->QueryActiveShellView(&view)) ||
+            FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&appDispatch))) ||
+            FAILED(appDispatch.As(&folderView)) ||
+            FAILED(folderView->get_Application(&appDispatch)) ||
+            FAILED(appDispatch.As(&shell)))
+            return false;
+
+        BSTR file = SysAllocString(exe.c_str());
+        VARIANT args{}, dir{}, operation{}, show{};
+        args.vt = VT_BSTR;
+        args.bstrVal = SysAllocString(arguments.c_str());
+        show.vt = VT_I4;
+        show.lVal = SW_SHOWNORMAL;
+        // Lets the app's window come to the front.
+        CoAllowSetForegroundWindow(shell.Get(), nullptr);
+        HRESULT hr = shell->ShellExecute(file, args, dir, operation, show);
+        SysFreeString(file);
+        VariantClear(&args);
+        return SUCCEEDED(hr);
+    }
+
+    void Start(const std::wstring& arguments)
     {
         std::wstring exe = ExePath();
+        if (StartThroughExplorer(exe, arguments))
+            return;
+        std::wstring commandLine = Quote(exe) + L" " + arguments;
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
         if (CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
@@ -90,22 +141,22 @@ namespace
     // Launches the app with these arguments, split over several processes if they don't fit in one.
     void Launch(const std::vector<std::wstring>& args)
     {
-        const std::wstring exe = Quote(ExePath());
-        std::wstring commandLine = exe;
-        bool hasArgs = false;
+        // Room for the quoted exe path in front of the arguments.
+        const size_t maxArguments = MaxCommandLine - Quote(ExePath()).size() - 1;
+        std::wstring arguments;
         for (const auto& arg : args)
         {
-            std::wstring next = L" " + arg;
-            if (hasArgs && commandLine.size() + next.size() > MaxCommandLine)
+            if (!arguments.empty() && arguments.size() + 1 + arg.size() > maxArguments)
             {
-                Start(commandLine);
-                commandLine = exe;
+                Start(arguments);
+                arguments.clear();
             }
-            commandLine += next;
-            hasArgs = true;
+            if (!arguments.empty())
+                arguments += L' ';
+            arguments += arg;
         }
-        if (hasArgs)
-            Start(commandLine);
+        if (!arguments.empty())
+            Start(arguments);
     }
 
     std::wstring PathOf(IShellItem* item)

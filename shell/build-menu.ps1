@@ -33,7 +33,7 @@ $dll = Join-Path $OutDir "${Name}Menu.dll"
 # Static CRT (/MT) so the DLL needs no Visual C++ redistributable.
 $cl = "cl /nologo /std:c++17 /O1 /MT /EHsc /W4 /WX /DUNICODE /D_UNICODE /LD " +
       "`"$here\ExplorerMenu.cpp`" /Fo`"$obj\\`" /Fe`"$dll`" " +
-      "/link /DEF:`"$here\ExplorerMenu.def`" /IMPLIB:`"$obj\${Name}Menu.lib`" shlwapi.lib shell32.lib ole32.lib runtimeobject.lib"
+      "/link /DEF:`"$here\ExplorerMenu.def`" /IMPLIB:`"$obj\${Name}Menu.lib`" shlwapi.lib shell32.lib ole32.lib oleaut32.lib uuid.lib runtimeobject.lib"
 # vcvars looks for vswhere on PATH. Everything goes to stdout because Windows PowerShell treats stderr as a failure.
 $env:PATH = "$(Split-Path $vswhere);$env:PATH"
 cmd /c "call `"$vcvars`" >nul 2>&1 && $cl 2>&1" | Out-Host
