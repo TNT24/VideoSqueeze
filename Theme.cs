@@ -111,20 +111,31 @@ class SmoothList : ListView
         }
     }
 
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    const int LVM_GETITEMCOUNT = 0x1004;
+
     void PaintBelowRows(Graphics g)
     {
-        if (View != View.Details || Items.Count == 0) return;
-        int top = GetItemRect(Items.Count - 1).Bottom;
-        if (top >= ClientSize.Height) return;
-        using (var b = new SolidBrush(BackColor)) g.FillRectangle(b, 0, top, ClientSize.Width, ClientSize.Height - top);
-        using var p = new Pen(Theme.Border);
-        var first = Items[0].SubItems;
-        for (int i = 0; i < first.Count - 1; i++) // same x as the cells' right border (Right - 1); none after the last column
+        if (View != View.Details || !IsHandleCreated) return;
+        // While rows are being removed or cleared, the native control repaints mid-way and can hold fewer rows than
+        // Items does, so go by the native count; and never let a paint-time glitch become a crash.
+        int count = Math.Min(Items.Count, (int)SendMessage(Handle, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero));
+        if (count == 0) return;
+        try
         {
-            int x = first[i].Bounds.Right - 1;
-            if (i == 0) x = first[1].Bounds.Left - 1; // sub-item 0's bounds span the whole row
-            g.DrawLine(p, x, top, x, ClientSize.Height);
+            int top = GetItemRect(count - 1).Bottom;
+            if (top >= ClientSize.Height) return;
+            using (var b = new SolidBrush(BackColor)) g.FillRectangle(b, 0, top, ClientSize.Width, ClientSize.Height - top);
+            using var p = new Pen(Theme.Border);
+            var first = Items[0].SubItems;
+            for (int i = 0; i < first.Count - 1; i++) // same x as the cells' right border (Right - 1); none after the last column
+            {
+                int x = first[i].Bounds.Right - 1;
+                if (i == 0) x = first[1].Bounds.Left - 1; // sub-item 0's bounds span the whole row
+                g.DrawLine(p, x, top, x, ClientSize.Height);
+            }
         }
+        catch (ArgumentException) { /* list changed under us; the next paint gets it right */ }
     }
 }
 
