@@ -35,6 +35,7 @@ public class MainForm : Form
     readonly ModernCheck chkDiscard = new() { Text = "Skip videos that wouldn't get smaller", AutoSize = true };
     readonly ModernCheck chkNotify = new() { Text = "Alert me when finished", AutoSize = true, Checked = true };
     readonly ModernCheck chkCompare = new() { Text = "Compare when finished", AutoSize = true };
+    readonly ModernCheck chkSeries = new() { Text = "Same series", AutoSize = true };
     readonly NotifyIcon tray = new();
     readonly ModernButton btnEstimate = new("Estimate savings");
     readonly ModernButton btnStart = new("Start", primary: true);
@@ -171,7 +172,7 @@ public class MainForm : Form
         presetGrid.Controls.Add(Caption("SAVE TO"), 0, 1);
         presetGrid.Controls.Add(outPanel, 1, 1);
         var checks = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Left, BackColor = Theme.Card, Margin = Padding.Empty };
-        foreach (var c in new[] { chkDiscard, chkNotify, chkCompare })
+        foreach (var c in new[] { chkDiscard, chkSeries, chkNotify, chkCompare })
         {
             c.ForeColor = Theme.Text;
             c.Margin = new Padding(0, 3, S(18), 3);
@@ -180,6 +181,7 @@ public class MainForm : Form
         presetGrid.Controls.Add(checks, 1, 2);
         presetGrid.SetColumnSpan(checks, 2);
         tips.SetToolTip(chkCompare, "When a run finishes, opens the side-by-side comparison for the last video it compressed.");
+        tips.SetToolTip(chkSeries, "The videos are episodes of one series: find the best quality on the first one, then just check it\nonce on each later episode (about 1 try instead of 3), searching again only if an episode needs it.\nEach finished episode is then spot-checked, and any that scores noticeably lower is marked in the list.");
         tips.SetToolTip(chkNotify,"Plays a sound, shows a Windows notification and flashes the taskbar button when a run finishes.");
         tray.Icon = Icon;
         tray.Text = "VideoSqueeze";
@@ -452,7 +454,8 @@ public class MainForm : Form
         Font font = list.Font;
         if (e.ColumnIndex == 2)
         {
-            color = text.StartsWith("Done") ? Theme.Success
+            color = text.Contains("— check") ? Theme.Warning
+                : text.StartsWith("Done") ? Theme.Success
                 : text.StartsWith("Failed") ? Theme.Error
                 : text.StartsWith("Skipped") || text.Contains("will be skipped") || text == "Stopped" ? Theme.Warning
                 : text == "Queued" ? Theme.SubtleText
@@ -575,6 +578,7 @@ public class MainForm : Form
         DiscardIfLarger = chkDiscard.Checked,
         NotifyWhenDone = chkNotify.Checked,
         CompareWhenDone = chkCompare.Checked,
+        SameSeries = chkSeries.Checked,
     };
 
     void LoadSettings()
@@ -593,6 +597,7 @@ public class MainForm : Form
         chkDiscard.Checked = s.DiscardIfLarger;
         chkNotify.Checked = s.NotifyWhenDone;
         chkCompare.Checked = s.CompareWhenDone;
+        chkSeries.Checked = s.SameSeries;
         cbPreset.SelectedIndex = Math.Clamp(s.Preset, 0, Settings.Presets.Length);
         loading = false;
         OnPresetChanged();
@@ -779,6 +784,8 @@ public class MainForm : Form
         KeepAwake(true);
         long before = 0, after = 0;
         string? lastCompressed = null;
+        var series = settings.SameSeries && settings.Mode == Mode.Auto ? SeriesMemory.Load() : null;
+        int flagged = 0;
         int n = 0, failed = 0;
         bool stopped = false;
         try
@@ -803,6 +810,7 @@ public class MainForm : Form
                 {
                     // Closing the window mid-encode keeps the work so far, to carry on next time; Stop discards it.
                     KeepUnfinished = () => closeWhenStopped,
+                    Series = series,
                 };
                 try
                 {
@@ -821,6 +829,7 @@ public class MainForm : Form
                         var known = estimates.TryGetValue(path, out var k) && k.Key == key ? k.Estimate : null;
                         var r = await Task.Run(() => squeezer.RunAsync(path, cts.Token, known));
                         item.SubItems[2].Text = r.Status;
+                        if (r.QualityFlagged) flagged++;
                         if (r.Saved)
                         {
                             if (r.OutputPath != null) { outputs[path] = r.OutputPath; lastCompressed = path; }
@@ -871,6 +880,8 @@ public class MainForm : Form
             lblStatus.Text = before > 0
                 ? $"Finished. {Format.Bytes(before)} → {Format.Bytes(after)}  ·  saved {Format.Bytes(before - after)} ({100.0 * (before - after) / before:0}%)."
                 : "Finished.";
+        if (!estimateOnly && flagged > 0)
+            lblStatus.Text += $"  ⚠ {flagged} episode(s) scored noticeably lower — see the list.";
         Log(lblStatus.Text);
 
         if (!stopped && chkNotify.Checked)

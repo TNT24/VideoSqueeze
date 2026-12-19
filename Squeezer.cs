@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace VideoSqueeze;
 
@@ -33,6 +34,8 @@ public class Settings
     public bool DiscardIfLarger { get; set; } = true;
     public bool NotifyWhenDone { get; set; } = true;
     public bool CompareWhenDone { get; set; }
+    /// <summary>The files are episodes of one series: reuse the quality found for an earlier, matching episode.</summary>
+    public bool SameSeries { get; set; }
 
     /// <summary>(best quality, worst quality, sensible default) for the codec's CRF/CQ scale.</summary>
     public static (int Min, int Max, int Default) QualityRange(Codec c) => c switch
@@ -43,7 +46,50 @@ public class Settings
     };
 }
 
-public record SqueezeResult(bool Saved, string Status, long OutputSize = 0, string? OutputPath = null);
+public record SqueezeResult(bool Saved, string Status, long OutputSize = 0, string? OutputPath = null, bool QualityFlagged = false);
+
+/// <summary>
+/// What the episodes of a series have in common, kept in %LOCALAPPDATA%\VideoSqueeze\series.json so a later run (the next
+/// season, say) starts from it too. Keyed by the settings and the kind of video, see <see cref="Squeezer.SeriesKey"/>.
+/// </summary>
+public class SeriesMemory
+{
+    public static string FilePath { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VideoSqueeze", "series.json");
+    const int KeptScores = 20;
+
+    /// <summary>Quality found per kind of video.</summary>
+    public Dictionary<string, int> Qualities { get; set; } = new();
+    /// <summary>Spot-check VMAF of the latest finished episodes, per kind of video.</summary>
+    public Dictionary<string, List<double>> SpotScores { get; set; } = new();
+
+    public static SeriesMemory Load()
+    {
+        try { if (File.Exists(FilePath)) return JsonSerializer.Deserialize<SeriesMemory>(File.ReadAllText(FilePath)) ?? new(); }
+        catch { }
+        return new();
+    }
+
+    public void AddScore(string key, double vmaf)
+    {
+        if (!SpotScores.TryGetValue(key, out var list)) SpotScores[key] = list = new();
+        list.Add(vmaf);
+        if (list.Count > KeptScores) list.RemoveRange(0, list.Count - KeptScores);
+    }
+
+    /// <summary>Saves; call while holding the lock on this object.</summary>
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            var tmp = FilePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(this));
+            File.Move(tmp, FilePath, true);
+        }
+        catch { } // only a speed-up: never fail an encode over it
+    }
+}
 
 /// <summary>Result of the quality search alone, without the full encode.</summary>
 public record Estimate(int Quality, double Vmaf, long PredictedSize, long OriginalSize)
@@ -171,11 +217,14 @@ class Squeezer
                 log($"  Output ({Format.Bytes(outSize)}) was not smaller than the original — discarded, original kept.");
                 return new SqueezeResult(false, "Skipped (not smaller)");
             }
+            var (spot, flagged) = Series != null && s.Mode == Mode.Auto ? await SpotCheckAsync(m, final, ct) : (null, false);
             File.Move(final, outPath);
             double saved = 100.0 * (1 - (double)outSize / m.Size);
             string change = saved >= 0 ? $"{saved:0.#}% smaller" : $"{-saved:0.#}% LARGER";
             log($"  ✔ {Format.Bytes(m.Size)} → {Format.Bytes(outSize)} ({change}) → {outPath}");
-            return new SqueezeResult(true, saved >= 0 ? $"Done (−{saved:0}%)" : $"Done (+{-saved:0}%)", outSize, outPath);
+            string status = saved >= 0 ? $"Done (−{saved:0}%)" : $"Done (+{-saved:0}%)";
+            if (spot is double v) status += flagged ? $" · ⚠ VMAF {v:0.#} — check" : $" · VMAF {v:0.#}";
+            return new SqueezeResult(true, status, outSize, outPath, flagged);
         }
         catch (OperationCanceledException) when (KeepUnfinished())
         {
@@ -193,6 +242,9 @@ class Squeezer
             }
         }
     }
+
+    /// <summary>Shared by every file of a run when <see cref="Settings.SameSeries"/> is on.</summary>
+    public SeriesMemory? Series { get; init; }
 
     /// <summary>When cancelled, keep the unfinished encode to carry on with next time instead of deleting it.</summary>
     public Func<bool> KeepUnfinished { get; init; } = () => false;
@@ -457,6 +509,60 @@ class Squeezer
         }
     }
 
+    /// <summary>The settings that decide the quality, and the kind of video: size, frame rate, source codec, deinterlacing.</summary>
+    internal string SeriesKey(MediaInfo m) => FormattableString.Invariant(
+        $"{s.Codec}|{s.Speed}|{s.TargetVmaf}|{m.Width}x{m.Height}|{m.Fps:0.###}|{m.VideoCodec}|{vf}");
+
+    // ---------- series spot check ----------
+
+    const int SpotWindows = 6;
+    const double SpotSeconds = 2;
+
+    /// <summary>
+    /// Measures the finished encode against the original in a few short windows spread through the video, and flags it
+    /// if it clearly falls short of the target or of the other episodes of the series.
+    /// </summary>
+    async Task<(double? Vmaf, bool Flagged)> SpotCheckAsync(MediaInfo m, string output, CancellationToken ct)
+    {
+        try
+        {
+            double dur = m.Duration;
+            int n = dur > SpotWindows * SpotSeconds * 3 ? SpotWindows : 1;
+            double sum = 0, worst = 100;
+            for (int i = 0; i < n; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                progress($"Spot-checking quality {i + 1}/{n}", (double)i / n);
+                double at = n == 1 ? 0 : dur * (i + 1) / (n + 1);
+                double v = await VmafAsync(output, m.Path, m.Height > 1440, ct, at, n == 1 ? Math.Max(dur, 1) : SpotSeconds, vf,
+                    refStream: m.VideoIndex);
+                sum += v;
+                worst = Math.Min(worst, v);
+            }
+            double avg = sum / n;
+            double? seriesAvg;
+            lock (Series!)
+            {
+                string key = SeriesKey(m);
+                seriesAvg = Series.SpotScores.TryGetValue(key, out var earlier) && earlier.Count > 0 ? earlier.Average() : null;
+                Series.AddScore(key, avg);
+                Series.Save();
+            }
+            // Short windows are noisy, so only a clear gap counts: 2 points under the target, or 3 under the series.
+            bool flagged = avg < s.TargetVmaf - 2 || (seriesAvg is double sa && avg < sa - 3);
+            log($"  Spot check: VMAF {avg:0.0} (lowest window {worst:0.0})" +
+                (seriesAvg is double a2 ? $", series so far {a2:0.0}" : "") +
+                (flagged ? " — ⚠ noticeably below the rest; worth a look in Compare." : " — consistent."));
+            return (avg, flagged);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            log($"  Spot check skipped: {ex.Message.Split('\n')[0]}");
+            return (null, false);
+        }
+    }
+
     // ---------- automatic quality search ----------
 
     /// <summary>
@@ -501,7 +607,8 @@ class Squeezer
             }
 
             log($"  Searching for the smallest size that keeps VMAF ≥ {s.TargetVmaf} ({refs.Count} sample(s))…");
-            int step = 0, maxSteps = (int)Math.Ceiling(Math.Log2(qMax - qMin + 1)) + 1;
+            int step = 0;
+            const int typicalSteps = 4;
             var results = new Dictionary<int, (double Vmaf, long Bytes)>();
 
             async Task<(double Vmaf, long Bytes)> Evaluate(int q)
@@ -509,21 +616,39 @@ class Squeezer
                 step++;
                 double vmafSum = 0;
                 long bytes = 0;
-                var perSample = new List<string>();
-                for (int i = 0; i < refs.Count; i++)
+                var perSample = new string[refs.Count];
+
+                async Task<string> Encode(int i)
                 {
-                    progress($"Finding best quality — try {step}, quality {q}, sample {i + 1}/{refs.Count}",
-                        Math.Min(1, (step - 1 + (double)i / refs.Count) / maxSteps));
                     var enc = Path.Combine(tmp, $"enc{i}_{q}.mkv");
                     var args = new List<string> { "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", refs[i] };
                     args.AddRange(VideoArgs(m, q, "mkv"));
                     args.AddRange(new[] { "-an", "-f", "matroska", enc });
                     await Tools.FfmpegAsync(args, ct);
-                    bytes += new FileInfo(enc).Length;
-                    double v = await VmafAsync(enc, refs[i], m.Height > 1440, ct);
-                    vmafSum += v;
-                    perSample.Add(v.ToString("0.0", CultureInfo.InvariantCulture));
-                    File.Delete(enc);
+                    return enc;
+                }
+
+                // Encode the next sample while VMAF scores the current one: NVENC works on the GPU and VMAF on the CPU,
+                // so the two overlap almost completely.
+                Task<string>? next = Encode(0);
+                try
+                {
+                    for (int i = 0; i < refs.Count; i++)
+                    {
+                        progress($"Finding best quality — try {step}, quality {q}, sample {i + 1}/{refs.Count}",
+                            Math.Min(0.99, (step - 1 + (double)i / refs.Count) / typicalSteps));
+                        var enc = await next!;
+                        next = i + 1 < refs.Count ? Encode(i + 1) : null;
+                        bytes += new FileInfo(enc).Length;
+                        double v = await VmafAsync(enc, refs[i], m.Height > 1440, ct, subsample: 2);
+                        vmafSum += v;
+                        perSample[i] = v.ToString("0.0", CultureInfo.InvariantCulture);
+                        File.Delete(enc);
+                    }
+                }
+                finally
+                {
+                    if (next != null) try { await next; } catch { } // never leave an ffmpeg running behind us
                 }
                 var r = (vmafSum / refs.Count, bytes);
                 results[q] = r;
@@ -531,24 +656,59 @@ class Squeezer
                 return r;
             }
 
-            // Binary search for the highest (= most compressed) quality value that still meets the target.
-            int lo = qMin, hi = qMax;
-            int? best = null;
-            bool first = true;
-            while (lo <= hi)
+            // Find the highest (= most compressed) quality value that still meets the target. Over a few steps VMAF falls
+            // almost in a straight line as the quality value rises, so aim at where that line crosses the target instead
+            // of halving the range: this usually settles in about 3 tries instead of 5–6. Only a measured value is chosen.
+            int? best = null, fail = null; // highest passing / lowest failing value measured so far
+            // Another episode of the same series already found its quality: check that one value once and keep it if
+            // it still reaches the target, instead of searching again. A darker or busier episode that misses it
+            // carries on with the normal search from there.
+            string seriesKey = SeriesKey(m);
+            int? seriesQ = Series != null && Series.Qualities.TryGetValue(seriesKey, out var sq) ? sq : null;
+            if (seriesQ != null) log($"  Same series: checking the quality an earlier episode used ({seriesQ}).");
+            int q = Math.Clamp(seriesQ ?? qDefault, qMin, qMax);
+            for (int guard = 0; guard < 12; guard++)
             {
-                int mid = first ? Math.Clamp(qDefault, lo, hi) : (lo + hi + 1) / 2;
-                first = false;
-                var (vmaf, _) = await Evaluate(mid);
-                if (vmaf >= s.TargetVmaf) { best = mid; lo = mid + 1; }
-                else hi = mid - 1;
+                var (vmaf, _) = await Evaluate(q);
+                if (vmaf >= s.TargetVmaf) best = Math.Max(best ?? q, q);
+                else fail = Math.Min(fail ?? q, q);
+                if (seriesQ != null && step == 1 && best != null) break;
+                if (best == qMax || fail == qMin) break;
+                if (best is int p && fail is int f)
+                {
+                    if (f - p <= 1) break;
+                    // Interpolate between the two measurements either side of the target.
+                    double vp = results[p].Vmaf, vfail = results[f].Vmaf;
+                    double cross = vp > vfail ? p + (vp - s.TargetVmaf) / (vp - vfail) * (f - p) : (p + f) / 2.0;
+                    int g = (int)Math.Floor(cross);
+                    if (g <= p) break; // the line says p + 1 would already miss the target
+                    q = Math.Min(g, f - 1);
+                }
+                else
+                {
+                    // Only one side measured so far: extrapolate, using the measured slope once there are two points.
+                    double slope = 0.6; // typical VMAF lost per quality step near 95
+                    if (results.Count >= 2)
+                    {
+                        var pts = results.OrderBy(kv => Math.Abs(kv.Value.Vmaf - s.TargetVmaf)).Take(2).ToArray();
+                        double measured = (pts[0].Value.Vmaf - pts[1].Value.Vmaf) / (pts[1].Key - pts[0].Key);
+                        if (measured > 0.05) slope = measured;
+                    }
+                    double cross = q + (vmaf - s.TargetVmaf) / slope;
+                    // Aim one step past the crossing so the next try most likely lands on the other side of it.
+                    q = best != null
+                        ? Math.Clamp((int)Math.Ceiling(cross) + 1, best.Value + 1, qMax)
+                        : Math.Clamp((int)Math.Floor(cross) - 1, qMin, fail!.Value - 1);
+                }
             }
             if (best == null)
             {
                 best = qMin;
+                if (!results.ContainsKey(qMin)) await Evaluate(qMin);
                 log($"  Target not reachable even at the highest quality — using quality {qMin}.");
             }
 
+            if (Series != null) lock (Series) { Series.Qualities[seriesKey] = best.Value; Series.Save(); }
             var chosen = results[best.Value];
             double sampledSeconds = len * refs.Count;
             long predicted = (long)(chosen.Bytes / sampledSeconds * Math.Max(m.Duration, len)) + m.AudioBytes;
@@ -565,15 +725,16 @@ class Squeezer
     /// <param name="start">Optional: measure only <paramref name="length"/> seconds from this point of both files.</param>
     /// <param name="refFilter">Optional filter for the reference, e.g. the deinterlacer the encode used.</param>
     internal static async Task<double> VmafAsync(string distorted, string reference, bool uhd, CancellationToken ct,
-        double? start = null, double length = 1, string? refFilter = null)
+        double? start = null, double length = 1, string? refFilter = null, int subsample = 1, int? refStream = null)
     {
         // The 4K model is calibrated for UHD viewing; the default model is for 1080p.
         string model = uhd ? "vmaf_4k_v0.6.1" : "vmaf_v0.6.1";
         // Pair frames by index, not timestamp: container timestamp rounding can otherwise shift one input by a frame,
         // which makes VMAF compare neighbouring frames and wildly under-report quality.
         string graph = $"[0:v]format={CompareFormat},settb=AVTB,setpts=N[d];" +
-                       $"[1:v]{(refFilter != null ? refFilter + "," : "")}format={CompareFormat},settb=AVTB,setpts=N[r];" +
-                       $"[d][r]libvmaf=model=version={model}:n_threads={Environment.ProcessorCount}";
+                       $"[1:{(refStream is int rs ? rs.ToString(CultureInfo.InvariantCulture) : "v")}]{(refFilter != null ? refFilter + "," : "")}format={CompareFormat},settb=AVTB,setpts=N[r];" +
+                       $"[d][r]libvmaf=model=version={model}:n_threads={Environment.ProcessorCount}" +
+                       (subsample > 1 ? $":n_subsample={subsample}" : "");
         var window = start is double s
             ? new[] { "-ss", s.ToString("0.###", CultureInfo.InvariantCulture), "-t", length.ToString("0.###", CultureInfo.InvariantCulture) }
             : Array.Empty<string>();
